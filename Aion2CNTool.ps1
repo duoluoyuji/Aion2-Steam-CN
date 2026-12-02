@@ -17,17 +17,74 @@ Add-Type -AssemblyName System.Drawing
 $ToolDir        = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $ZhDir          = Join-Path $ToolDir 'zh'
 $ZhTwDir        = Join-Path $ToolDir 'zh-TW'
+$JaDir          = Join-Path $ToolDir 'ja-JP'
 $LangName       = '简体中文'
 $ActiveSourceDir = $ZhDir
 if ($Lang -eq 'zh-TW' -or $Lang -eq 'tw' -or $Lang -eq 'cht') {
     $ActiveSourceDir = $ZhTwDir
     $LangName = '繁体中文'
 }
-$CurrentVersion = '1.4.3'
+$CurrentVersion = '1.7.0'
 # 3393110 为 Steam 正式服 AppID，4972320 为 Steam Playtest 测试服 AppID
 $AppIds         = @('3393110', '4972320')
 $RemoteVersionUrl   = 'https://raw.githubusercontent.com/duoluoyuji/Aion2-Steam-CN/main/version.json'
 $FallbackVersionUrl = 'https://ghp.ci/https://raw.githubusercontent.com/duoluoyuji/Aion2-Steam-CN/main/version.json'
+
+# ==================== 客户端状态检测 ====================
+function Get-Sha256([string]$Path) {
+    try { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } catch { return '' }
+}
+
+function Get-ClientState([string]$Root) {
+    $stem = 'pakchunk503000-Windows_0_P'
+    $textPak = Join-Path $Root "Aion2\Content\Paks\L10N\Text\ja-JP\$stem.pak"
+    $fontPak = Join-Path $Root "Aion2\Content\Paks\pakchunk0-Windows.pak"
+    $backupDir = Join-Path $Root "Aion2_Japanese_Backup_Safe"
+    $bakText = Join-Path $backupDir "$stem.pak.bak"
+    $bakFont = Join-Path $backupDir "pakchunk0-Windows.pak.bak"
+    if (-not (Test-Path $textPak)) { return '缺少日文语言包' }
+    if (-not (Test-Path $fontPak)) { return '缺少字体包' }
+
+    $lt = Get-Sha256 $textPak
+    $lf = Get-Sha256 $fontPak
+    $zh = Get-Sha256 (Join-Path $ZhDir "$stem.pak")
+    $tw = Get-Sha256 (Join-Path $ZhTwDir "$stem.pak")
+    $fp = Get-Sha256 (Join-Path $JaDir 'pakchunk0-Windows.pak')
+
+    if ($lt -eq $zh -or $lt -eq $tw) { return '本工具汉化版' }
+
+    $bt = if (Test-Path $bakText) { Get-Sha256 $bakText } else { '' }
+    $bf = if (Test-Path $bakFont) { Get-Sha256 $bakFont } else { '' }
+    if ($bt -and $lf -eq $bf -and $lt -eq $bt) { return '官方原版' }
+    return '可安装'
+}
+
+function Restore-ClientFiles([string]$Root) {
+    $stem = 'pakchunk503000-Windows_0_P'
+    $jaPaksDir = Join-Path $Root "Aion2\Content\Paks\L10N\Text\ja-JP"
+    $rootPaksDir = Join-Path $Root "Aion2\Content\Paks"
+    $backupDir = Join-Path $Root "Aion2_Japanese_Backup_Safe"
+    $bakText = Join-Path $backupDir "$stem.pak.bak"
+    $bakFont = Join-Path $backupDir "pakchunk0-Windows.pak.bak"
+    $zh = Get-Sha256 (Join-Path $ZhDir "$stem.pak")
+    $tw = Get-Sha256 (Join-Path $ZhTwDir "$stem.pak")
+    $fp = Get-Sha256 (Join-Path $JaDir 'pakchunk0-Windows.pak')
+    $bt = if (Test-Path $bakText) { Get-Sha256 $bakText } else { '' }
+    $bf = if (Test-Path $bakFont) { Get-Sha256 $bakFont } else { '' }
+    $bakTextOk = $bt -and ($bt -ne $zh) -and ($bt -ne $tw)
+    $bakFontOk = $bf -and ($bf -ne $fp)
+    if (-not $bakTextOk -and -not $bakFontOk) { return $false }
+
+    if ($bakTextOk) {
+        New-Item -ItemType Directory -Path $jaPaksDir -Force | Out-Null
+        foreach ($ext in @('pak','sig','ucas','utoc')) {
+            $b = Join-Path $backupDir "$stem.$ext.bak"
+            if (Test-Path $b) { Copy-Item $b (Join-Path $jaPaksDir "$stem.$ext") -Force }
+        }
+    }
+    if ($bakFontOk) { Copy-Item $bakFont (Join-Path $rootPaksDir 'pakchunk0-Windows.pak') -Force }
+    return $true
+}
 
 # ==================== 控制台作者署名横幅 ====================
 function Show-Banner {
@@ -561,7 +618,65 @@ function Safe-CopyFile($src, $dst) {
     if (Test-Path $dst) {
         Set-ItemProperty -Path $dst -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
     }
-    Copy-Item $src $dst -Force
+    $tmp = "$dst.new"
+    $old = "$dst.old"
+    if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
+    Copy-Item $src $tmp -Force
+    $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+    $tmpHash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    if ($srcHash -ne $tmpHash) {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+        throw "文件复制不完整（可能被杀毒软件拦截或磁盘错误）：$dst"
+    }
+    if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $dst) { Move-Item $dst $old -Force }
+    try {
+        Move-Item $tmp $dst -Force
+    } catch {
+        if (Test-Path $old) { Move-Item $old $dst -Force -ErrorAction SilentlyContinue }
+        throw "替换文件失败（文件可能被占用）：$dst"
+    }
+    if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
+    return $srcHash
+}
+
+function Write-InstallLog($msg) {
+    try {
+        $log = Join-Path $ToolDir '汉化日志.txt'
+        $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "  " + $msg
+        Add-Content -LiteralPath $log -Value $line -Encoding UTF8
+    } catch { }
+}
+
+# 把游戏的文字语言入口设为「日本語」。游戏从 Engine.ini 的 [Internationalization] Culture 读取。
+function Ensure-JapaneseCulture {
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'Aion2\Saved_Global\Config\Windows\Engine.ini'),
+        (Join-Path $env:LOCALAPPDATA 'AION2\Saved_Global\Config\Windows\Engine.ini'),
+        (Join-Path $env:LOCALAPPDATA 'Aion2\Saved\Config\Windows\Engine.ini'),
+        (Join-Path $env:LOCALAPPDATA 'AION2\Saved\Config\Windows\Engine.ini')
+    ) | Select-Object -Unique
+    foreach ($f in $candidates) {
+        if (-not (Test-Path $f)) { continue }
+        try {
+            $bak = "$f.bak_aioncn"
+            if (-not (Test-Path $bak)) { Copy-Item $f $bak -Force }
+            $t = [System.IO.File]::ReadAllText($f, [System.Text.Encoding]::UTF8)
+            if ($t -match '(?m)^Culture=(.*)$' -and $matches[1].Trim() -eq 'ja-JP') { continue }
+            if ($t -match '(?m)^Culture=') {
+                $t2 = [regex]::Replace($t, '(?m)^Culture=.*$', 'Culture=ja-JP', 1)
+            } elseif ($t -match '(?m)^\[Internationalization\]') {
+                $t2 = [regex]::Replace($t, '(?m)^\[Internationalization\][ \t]*$', "[Internationalization]`r`nCulture=ja-JP", 1)
+            } else {
+                $t2 = $t.TrimEnd() + "`r`n`r`n[Internationalization]`r`nCulture=ja-JP`r`n"
+            }
+            [System.IO.File]::WriteAllText($f, $t2, (New-Object System.Text.UTF8Encoding($false)))
+            Write-Host "-> 已把游戏文字语言设为 日本語: $f" -ForegroundColor Green
+            Write-InstallLog "语言入口已设为 ja-JP: $f"
+        } catch {
+            Write-Host "-> 写入语言设置失败（不影响文件安装）: $f" -ForegroundColor Yellow
+        }
+    }
 }
 
 function Safe-RemoveDirectory($dir) {
@@ -600,6 +715,22 @@ if ($Install) {
         exit 1
     }
 
+    Ensure-JapaneseCulture
+
+    # 安装前自检：包文件必须是完整文件（防止压缩包没解压完整/被杀软清空）
+    $stemCheck = 'pakchunk503000-Windows_0_P'
+    $srcTextCheck = Join-Path $ActiveSourceDir "$stemCheck.pak"
+    $srcFontCheck = Join-Path $JaDir 'pakchunk0-Windows.pak'
+    $badPayload = @()
+    if (-not (Test-Path $srcTextCheck) -or (Get-Item $srcTextCheck).Length -lt 1000000) { $badPayload += $srcTextCheck }
+    if (-not (Test-Path $srcFontCheck) -or (Get-Item $srcFontCheck).Length -lt 10000000) { $badPayload += $srcFontCheck }
+    if ($badPayload.Count -gt 0) {
+        $msg = "安装包不完整，不能安装：`n`n" + ($badPayload -join "`n") + "`n`n请重新解压压缩包（不要在压缩软件里直接运行），并检查杀毒软件是否拦截了 pak 文件。"
+        Write-Host $msg -ForegroundColor Red
+        [System.Windows.Forms.MessageBox]::Show($msg, "安装包不完整", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        exit 1
+    }
+
     $processedCount = 0
     foreach ($gameRoot in $selectedRoots) {
         $processedCount++
@@ -608,41 +739,103 @@ if ($Install) {
         Write-Host ">>> 正在处理目标游戏目录 [$processedCount/$($selectedRoots.Count)]: $gameRoot" -ForegroundColor Green
         Write-Host "========================================================================" -ForegroundColor DarkCyan
 
+        $clientState = Get-ClientState $gameRoot
+        Write-Host "-> 当前客户端状态: $clientState" -ForegroundColor Cyan
+
+        if ($clientState -eq '可安装') {
+            Write-Host "-> 未检测到本工具汉化文件，直接安装。" -ForegroundColor Green
+        }
+        elseif ($clientState -notin @('官方原版', '本工具汉化版')) {
+            Write-Host "-> 客户端文件不完整，已中止安装。" -ForegroundColor Red
+            [System.Windows.Forms.MessageBox]::Show("当前客户端缺少必要的语言包文件：`n$gameRoot`n`n状态：$clientState`n`n请在 Steam / PURPLE 中校验游戏文件完整性后再安装。", "客户端文件不完整", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            exit 1
+        }
+
         $backupDir    = Join-Path $gameRoot "Aion2_Japanese_Backup_Safe"
         $jaL10nDir    = Join-Path $gameRoot "Aion2\Content\L10N\Text\ja-JP"
         $jaPaksDir    = Join-Path $gameRoot "Aion2\Content\Paks\L10N\Text\ja-JP"
         $jaStartupDir = Join-Path $gameRoot "Aion2\Content\StartUpData\Table\L10N\ja-JP"
+        $rootPaksDir  = Join-Path $gameRoot "Aion2\Content\Paks"
         $stem = 'pakchunk503000-Windows_0_P'
         $exts = @('pak', 'sig', 'ucas', 'utoc')
+        $fontLive = Join-Path $rootPaksDir "pakchunk0-Windows.pak"
+        $fontBak  = Join-Path $backupDir "pakchunk0-Windows.pak.bak"
 
-        Write-Host "[2/4] 正在建立官方原版日文语言备份..." -ForegroundColor Cyan
-        if (-not (Test-Path $backupDir)) {
-            New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+        Write-Host "[2/4] 正在建立官方原版备份（日文语言包 + 字体包）..." -ForegroundColor Cyan
+        New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+        $livePak = Join-Path $jaPaksDir "$stem.pak"
+        $bakPak  = Join-Path $backupDir "$stem.pak.bak"
+        $payloadHash = @()
+        foreach ($pp in @((Join-Path $JaDir 'pakchunk0-Windows.pak'), (Join-Path $ZhDir "$stem.pak"), (Join-Path $ZhTwDir "$stem.pak"))) {
+            if (Test-Path $pp) { $payloadHash += (Get-FileHash -LiteralPath $pp -Algorithm SHA256).Hash }
+        }
+        $liveHash = ''
+        if (Test-Path $livePak) { $liveHash = (Get-FileHash -LiteralPath $livePak -Algorithm SHA256).Hash }
+        $bakHash = ''
+        if (Test-Path $bakPak) { $bakHash = (Get-FileHash -LiteralPath $bakPak -Algorithm SHA256).Hash }
+        $fontHash = ''
+        if (Test-Path $fontLive) { $fontHash = (Get-FileHash -LiteralPath $fontLive -Algorithm SHA256).Hash }
+        $fontBakHash = ''
+        if (Test-Path $fontBak) { $fontBakHash = (Get-FileHash -LiteralPath $fontBak -Algorithm SHA256).Hash }
+
+        # 语言包备份：始终以"安装前的当前文件"作为还原点；与本工具包相同则不备份
+        $needTextBak = $liveHash -and ($payloadHash -notcontains $liveHash) -and ($liveHash -ne $bakHash)
+        if ($needTextBak) {
             foreach ($ext in $exts) {
                 $src = Join-Path $jaPaksDir "$stem.$ext"
                 if ((Test-Path $src) -and ((Get-Item $src).Length -gt 0)) {
                     Copy-Item $src (Join-Path $backupDir "$stem.$ext.bak") -Force
                 }
             }
-            Write-Host "-> 官方原版日文文件已安全备份至: $backupDir" -ForegroundColor Green
+            Write-Host "-> 已把当前文件备份为还原点: $backupDir" -ForegroundColor Green
+        } elseif ($bakHash) {
+            Write-Host "-> 已有还原点备份，跳过。" -ForegroundColor Gray
         } else {
-            Write-Host "-> 本地已存在日文原版备份，跳过覆盖。" -ForegroundColor Gray
+            Write-Host "-> 警告：未找到可用的还原点备份。" -ForegroundColor Yellow
         }
 
-        Write-Host "[3/4] 正在释放中文数据表 (L10NString.dat，日文入口)..." -ForegroundColor Cyan
-        New-Item -ItemType Directory -Path $jaL10nDir -Force | Out-Null
-        Safe-CopyFile (Join-Path $ActiveSourceDir "L10NString.dat") (Join-Path $jaL10nDir "L10NString.dat")
-
-        Write-Host "[4/4] 正在隔离官方日文语言包 (清空 pak / 移除签名)..." -ForegroundColor Cyan
-        New-Item -ItemType Directory -Path $jaPaksDir -Force | Out-Null
-        foreach ($ext in @('sig', 'ucas', 'utoc')) {
-            $p = Join-Path $jaPaksDir "$stem.$ext"
-            if (Test-Path $p) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+        # 字体包备份：同样以当前文件为准
+        $needFontBak = $fontHash -and ($payloadHash -notcontains $fontHash) -and ($fontHash -ne $fontBakHash)
+        if ($needFontBak) {
+            Copy-Item $fontLive $fontBak -Force
+            Write-Host "-> 字体包已备份为还原点。" -ForegroundColor Green
+        } elseif ($fontBakHash) {
+            Write-Host "-> 已有字体包还原点，跳过。" -ForegroundColor Gray
+        } else {
+            Write-Host "-> 警告：未找到字体包还原点。" -ForegroundColor Yellow
         }
-        $pakPath = Join-Path $jaPaksDir "$stem.pak"
-        try { Set-ItemProperty -Path $pakPath -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue } catch {}
-        [System.IO.File]::WriteAllBytes($pakPath, [byte[]]@())
-        Write-Host "-> 该目录汉化部署完成！" -ForegroundColor Green
+
+        # 注意：安装过程不删除游戏目录里的任何文件（避免误删客户端正在使用的文件）
+
+        try {
+            Write-Host "[3/4] 正在部署字体包 (pakchunk0-Windows.pak)..." -ForegroundColor Cyan
+            $fontHashNow = Safe-CopyFile (Join-Path $JaDir 'pakchunk0-Windows.pak') $fontLive
+            Write-InstallLog "安装 $gameRoot : 字体包 $fontHashNow"
+
+            Write-Host "[4/4] 正在部署 $($LangName) 文本包..." -ForegroundColor Cyan
+            New-Item -ItemType Directory -Path $jaPaksDir -Force | Out-Null
+            $srcText = Join-Path $ActiveSourceDir "$stem.pak"
+            $liveText = Join-Path $jaPaksDir "$stem.pak"
+            $textHashNow = Safe-CopyFile $srcText $liveText
+            if (-not (Test-Path $liveText)) { throw "文本包安装后不存在：$liveText" }
+            if ((Get-Item $liveText).Length -ne (Get-Item $srcText).Length) { throw "文本包安装后大小不一致：$liveText" }
+            Write-InstallLog "安装 $gameRoot : 文本包 $textHashNow (大小 $((Get-Item $liveText).Length))"
+            Write-Host "-> 该目录汉化部署完成！" -ForegroundColor Green
+        } catch {
+            Write-InstallLog "安装失败 $gameRoot : $($_.Exception.Message)"
+            $restored = Restore-ClientFiles $gameRoot
+            $logPath = Join-Path $ToolDir '汉化日志.txt'
+            if ($restored) {
+                Write-Host "-> 安装失败，已自动还原为官方日文（不会停留在英文/方框状态）。" -ForegroundColor Yellow
+                $tip = '游戏已自动还原为官方日文，可以直接正常进入游戏。'
+            } else {
+                Write-Host "-> 安装失败，且没有可用的官方备份，请在 Steam / PURPLE 校验游戏完整性。" -ForegroundColor Red
+                $tip = '没有可用的官方备份，请在 Steam / PURPLE 校验游戏完整性后再试。'
+            }
+            $msg = "汉化没有安装成功。`n`n原因：$($_.Exception.Message)`n`n$tip`n`n日志文件：`n$logPath`n`n请把这个「汉化日志.txt」发给作者。"
+            [System.Windows.Forms.MessageBox]::Show($msg, '汉化失败', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            throw
+        }
     }
 
     Write-Host ""
@@ -684,19 +877,36 @@ elseif ($Restore) {
         $jaL10nDir = Join-Path $gameRoot "Aion2\Content\L10N\Text\ja-JP"
         $jaPaksDir = Join-Path $gameRoot "Aion2\Content\Paks\L10N\Text\ja-JP"
         $jaStartupDir = Join-Path $gameRoot "Aion2\Content\StartUpData\Table\L10N\ja-JP"
+        $rootPaksDir = Join-Path $gameRoot "Aion2\Content\Paks"
         $stem = 'pakchunk503000-Windows_0_P'
         $exts = @('pak', 'sig', 'ucas', 'utoc')
 
-        Write-Host "[2/3] 清理汉化数据表..." -ForegroundColor Cyan
-        $looseDat = Join-Path $jaL10nDir "L10NString.dat"
-        if (Test-Path $looseDat) { Remove-Item $looseDat -Force -ErrorAction SilentlyContinue }
-        $startupDat = Join-Path $jaStartupDir "L10NString.dat"
-        if (Test-Path $startupDat) { Remove-Item $startupDat -Force -ErrorAction SilentlyContinue }
+        Write-Host "[2/3] 清理残留与旧版外置数据表..." -ForegroundColor Cyan
+        foreach ($loose in @((Join-Path $jaL10nDir 'L10NString.dat'), (Join-Path $jaStartupDir 'L10NString.dat'))) {
+            if (Test-Path $loose) { Remove-Item $loose -Force -ErrorAction SilentlyContinue }
+        }
+        Get-ChildItem $jaPaksDir -File -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -like "$stem.*.bak" -or $_.Name -like "packchunk*.pak"
+        } | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 
-        Write-Host "[3/3] 还原官方原版日文语言包..." -ForegroundColor Cyan
+        Write-Host "[3/3] 还原官方日文语言包与字体包..." -ForegroundColor Cyan
         $restored = $false
         New-Item -ItemType Directory -Path $jaPaksDir -Force | Out-Null
-        if (Test-Path $backupDir) {
+        $bakTextOk = $false
+        $bakFontOk = $false
+        $bakText = Join-Path $backupDir "$stem.pak.bak"
+        $bakFont = Join-Path $backupDir "pakchunk0-Windows.pak.bak"
+        $zhPayload = Get-Sha256 (Join-Path $ZhDir "$stem.pak")
+        $twPayload = Get-Sha256 (Join-Path $ZhTwDir "$stem.pak")
+        $fontPayload = Get-Sha256 (Join-Path $JaDir 'pakchunk0-Windows.pak')
+        if (Test-Path $bakText) {
+            $bt = Get-Sha256 $bakText
+            $bakTextOk = ($bt -ne $zhPayload) -and ($bt -ne $twPayload)
+        }
+        if (Test-Path $bakFont) {
+            $bakFontOk = ((Get-Sha256 $bakFont) -ne $fontPayload)
+        }
+        if ($bakTextOk -or $bakFontOk) {
             foreach ($ext in $exts) {
                 $bak = Join-Path $backupDir "$stem.$ext.bak"
                 $dst = Join-Path $jaPaksDir "$stem.$ext"
@@ -705,21 +915,17 @@ elseif ($Restore) {
                     $restored = $true
                 }
             }
-        }
-        # 清理目录里可能残留的改名备份，避免被客户端当作资源扫描
-        Get-ChildItem $jaPaksDir -File -Filter "$stem.*.bak" -ErrorAction SilentlyContinue | ForEach-Object {
-            Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
-        }
-        if (-not $restored) {
-            $pakPath = Join-Path $jaPaksDir "$stem.pak"
-            if ((Test-Path $pakPath) -and ((Get-Item $pakPath).Length -eq 0)) {
-                Remove-Item $pakPath -Force -ErrorAction SilentlyContinue
+            $fontBak = Join-Path $backupDir "pakchunk0-Windows.pak.bak"
+            if (Test-Path $fontBak) {
+                Safe-CopyFile $fontBak (Join-Path $rootPaksDir "pakchunk0-Windows.pak")
+                $restored = $true
             }
         }
         if ($restored) {
             Write-Host "-> 还原成功！已完整恢复官方原版日文状态。" -ForegroundColor Green
         } else {
-            Write-Host "-> 未检测到本地备份，已为您清理汉化数据，建议检验文件完整性。" -ForegroundColor Yellow
+            Write-Host "-> 未找到有效官方备份，无法自动还原。" -ForegroundColor Yellow
+            [System.Windows.Forms.MessageBox]::Show("未找到有效的官方原版备份，无法自动还原。`n`n请在 Steam / PURPLE 中对该游戏执行「验证文件完整性」，校验完成后再重新安装汉化。", "需要校验游戏完整性", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
         }
     }
 
